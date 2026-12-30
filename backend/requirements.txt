@@ -1,0 +1,17 @@
+# Core Web & API
+Django>=5.1,<6.0
+djangorestframework>=3.15
+django-cors-headers>=4.4
+python-dotenv>=1.0
+
+# Database (psycopg 3 — required by both Django 5 and LangGraph PostgresSaver)
+psycopg[binary,pool]>=3.2
+
+# Agentic Workflow
+langgraph>=0.2
+langgraph-checkpoint-postgres>=2.0
+langchain-core>=0.3
+
+# Testing
+pytest>=8.3
+pytest-django>=4.9
