@@ -3,7 +3,7 @@ import io
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from typing import Iterable, TextIO
+from typing import Any, Iterable, TextIO
 
 from django.db import transaction
 from django.utils.dateparse import parse_datetime
@@ -17,6 +17,8 @@ class IngestionResult:
     total_rows: int = 0
     inserted_count: int = 0
     skipped_count: int = 0
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
+
     errors: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -25,6 +27,8 @@ class IngestionResult:
             "total_rows": self.total_rows,
             "inserted_count": self.inserted_count,
             "skipped_count": self.skipped_count,
+            "conflict_count": len(self.conflicts),
+            "conflicts": self.conflicts,
             "error_count": len(self.errors),
             "errors": self.errors,
         }
@@ -75,10 +79,40 @@ def _parse_row(row: dict, source: str, row_num: int) -> LedgerEntry:
         raw_payload=dict(row),
     )
 
+FINGERPRINT_FIELDS = (
+    "reference_id",
+    "amount",
+    "fee",
+    "currency",
+    "direction",
+    "status",
+    "transaction_date",
+)
+
+
+def _entry_fingerprint(entry: LedgerEntry) -> dict[str, Any]:
+    return {field_name: getattr(entry, field_name) for field_name in FINGERPRINT_FIELDS}
+
+
+def _diff_fingerprints(
+    existing: dict[str, Any], incoming: dict[str, Any]
+) -> dict[str, dict[str, str]]:
+    """Return a field-by-field diff for any financial field that changed."""
+    diff: dict[str, dict[str, str]] = {}
+    for field_name in FINGERPRINT_FIELDS:
+        if existing[field_name] != incoming[field_name]:
+            diff[field_name] = {
+                "existing": str(existing[field_name]),
+                "incoming": str(incoming[field_name]),
+            }
+    return diff
+
 def ingest_entries(rows: Iterable[dict], source: str) -> IngestionResult:
     """
     Idempotently ingest an iterable of transaction dicts for a given source.
-    Re-submitting existing (source, external_id) rows skips them cleanly with zero duplicates.
+    - Exact repeats of (source, external_id) are skipped cleanly.
+    - Mutated repeats (same external_id, different financial fields) are flagged in
+      `conflicts` without overwriting historical ledger records.
     """
     normalized_source = str(source).strip().upper()
     if normalized_source not in LedgerEntry.Source.values:
@@ -95,9 +129,22 @@ def ingest_entries(rows: Iterable[dict], source: str) -> IngestionResult:
             result.errors.append(str(exc))
             continue
 
-        # Deduplicate duplicates that appear inside the exact same upload
+        # Check for duplicates or conflicting edits inside the same upload
         if entry.external_id in parsed_by_external_id:
-            result.skipped_count += 1
+            diff = _diff_fingerprints(
+                _entry_fingerprint(parsed_by_external_id[entry.external_id]),
+                _entry_fingerprint(entry),
+            )
+            if diff:
+                result.conflicts.append(
+                    {
+                        "external_id": entry.external_id,
+                        "reason": "Conflicting duplicate external_id within the same upload",
+                        "diff": diff,
+                    }
+                )
+            else:
+                result.skipped_count += 1
             continue
 
         parsed_by_external_id[entry.external_id] = entry
@@ -106,21 +153,35 @@ def ingest_entries(rows: Iterable[dict], source: str) -> IngestionResult:
         return result
 
     with transaction.atomic():
-        # Single SELECT to find which external_ids already exist in Postgres
-        existing_ids = set(
-            LedgerEntry.objects.filter(
-                source=normalized_source,
-                external_id__in=parsed_by_external_id.keys(),
-            ).values_list("external_id", flat=True)
-        )
+        # Single SELECT fetching only external_id + fingerprint fields
+        existing_entries = LedgerEntry.objects.filter(
+            source=normalized_source,
+            external_id__in=parsed_by_external_id.keys(),
+        ).only("external_id", *FINGERPRINT_FIELDS)
 
-        new_entries = [
-            entry
-            for ext_id, entry in parsed_by_external_id.items()
-            if ext_id not in existing_ids
-        ]
+        existing_by_id = {obj.external_id: obj for obj in existing_entries}
+        new_entries: list[LedgerEntry] = []
 
-        result.skipped_count += len(existing_ids)
+        for ext_id, incoming_entry in parsed_by_external_id.items():
+            existing_entry = existing_by_id.get(ext_id)
+            if existing_entry is None:
+                new_entries.append(incoming_entry)
+                continue
+
+            diff = _diff_fingerprints(
+                _entry_fingerprint(existing_entry),
+                _entry_fingerprint(incoming_entry),
+            )
+            if diff:
+                result.conflicts.append(
+                    {
+                        "external_id": ext_id,
+                        "reason": "Existing ledger entry has different financial values; submit an adjustment entry with a new external_id instead",
+                        "diff": diff,
+                    }
+                )
+            else:
+                result.skipped_count += 1
 
         if new_entries:
             # ignore_conflicts=True protects against concurrent upload race conditions

@@ -31,11 +31,14 @@ class LedgerCSVUploadView(APIView):
         uploaded_file = validated_data["file"]
 
         result = ingest_csv_file(uploaded_file, source=source)
-        http_status = (
-            status.HTTP_201_CREATED
-            if result.inserted_count > 0
-            else status.HTTP_200_OK
-        )
+        if result.inserted_count > 0:
+            http_status = status.HTTP_201_CREATED
+        elif result.conflicts:
+            http_status = status.HTTP_409_CONFLICT
+        else:
+            http_status = status.HTTP_200_OK
+        return Response(result.to_dict(), status=http_status)
+
         return Response(result.to_dict(), status=http_status)
 
 class LedgerEntryListView(generics.ListAPIView):
